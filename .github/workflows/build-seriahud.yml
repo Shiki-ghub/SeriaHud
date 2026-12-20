@@ -221,8 +221,8 @@ jobs:
             exit 0
           fi
           CAPTION="SeriaHud APK (${BUILD_TYPE}, signed)
-Commit: ${GITHUB_SHA::7}
-SDM845 Fix: ${SD845_FIX}"
+          Commit: ${GITHUB_SHA::7}
+          SDM845 Fix: ${SD845_FIX}"
           curl -fsSL -X POST "https://api.telegram.org/bot${BOT_API_KEY}/sendDocument" \
             -F chat_id="${CHANNEL_ID}" \
             -F document=@"${APK_PATH}" \
