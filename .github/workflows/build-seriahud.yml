@@ -1,0 +1,229 @@
+name: Build SeriaHud APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Tipe build APK"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+      apply_sd845_fix:
+        description: "Terapkan patch suhu CPU SDM845 (Poco F1) & akurasi FPS"
+        required: true
+        default: true
+        type: boolean
+      run_tests:
+        description: "Jalankan unit test sebelum build APK"
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    name: Build SeriaHud (${{ inputs.build_type || 'release' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Apply SDM845 CPU temp & accuracy fixes
+        if: ${{ inputs.apply_sd845_fix == true || github.event_name == 'push' }}
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import textwrap
+
+          # 1. Patch QcomHardwareProvider.kt for SDM845 thermal zone names
+          qcom_path = Path("app/src/main/java/org/chtholly/seriahud/QcomHardwareProvider.kt")
+          qcom_src = qcom_path.read_text(encoding="utf-8")
+
+          old_thermal_block = textwrap.indent(textwrap.dedent(r'''
+              // Find thermal zones
+              val thermals = Shell.cmd("for tz in /sys/class/thermal/thermal_zone*; do echo \"\$tz \$(cat \$tz/type)\"; done").exec().out
+              for (line in thermals) {
+                  val lower = line.lowercase()
+                  if (lower.contains("cpu_therm") || lower.contains("msm_therm") || lower.contains("tsens_tz_sensor") || lower.contains("xo_therm") || lower.contains("cpullc-0-0") || lower.contains("cpu-") || lower.contains("cpuss-")) {
+                      if (socTempPath.isEmpty() || lower.contains("cpu_therm") || lower.contains("msm_therm") || lower.contains("tsens_tz_sensor0") || lower.contains("cpu-0-0-0") || lower.contains("cpuss-0")) {
+                          socTempPath = line.split(" ")[0] + "/temp"
+                      }
+                  }
+                  if (lower.contains("batt_therm") || lower.contains("battery")) {
+                      battTempPath = line.split(" ")[0] + "/temp"
+                  }
+              }
+          ''').strip("\n"), "        ")
+
+          new_thermal_block = textwrap.indent(textwrap.dedent(r'''
+              // Find thermal zones (including SDM845 cpu0-gold-usr / cpu0-silver-usr / cpuss0-usr)
+              val thermals = Shell.cmd(
+                  "for tz in /sys/class/thermal/thermal_zone*; do " +
+                  "t=\$(cat \$tz/type 2>/dev/null); v=\$(cat \$tz/temp 2>/dev/null); " +
+                  "echo \"\$tz \$t \$v\"; done"
+              ).exec().out
+              var bestSocPriority = Int.MAX_VALUE
+              for (line in thermals) {
+                  val parts = line.trim().split("\\s+".toRegex())
+                  if (parts.size < 2) continue
+                  val tzPath = parts[0]
+                  val tzType = parts[1].lowercase()
+                  val tzVal = parts.getOrNull(2)?.toFloatOrNull()
+                  val isValidReading = tzVal != null && tzVal > 0f
+
+                  if (isValidReading) {
+                      val priority = when {
+                          tzType == "cpu0-gold-usr" || tzType == "cpu-0-0-0" || tzType == "cpuss-0" ||
+                          tzType == "cpuss0-usr" || tzType == "cpu_therm" || tzType == "msm_therm" ||
+                          tzType == "tsens_tz_sensor0" -> 1
+                          tzType.contains("gold-usr") || tzType.contains("silver-usr") ||
+                          tzType.startsWith("cpuss") || tzType.startsWith("cluster") ||
+                          tzType.contains("cpu-") || tzType.contains("cpullc-0-0") ||
+                          tzType.contains("tsens_tz_sensor") -> 2
+                          tzType.contains("soc") || tzType.contains("xo-therm") ||
+                          tzType.contains("xo_therm") || tzType.contains("quiet-therm") -> 3
+                          else -> Int.MAX_VALUE
+                      }
+                      if (priority < bestSocPriority) {
+                          bestSocPriority = priority
+                          socTempPath = "$tzPath/temp"
+                      }
+                  }
+                  if (tzType.contains("batt_therm") || tzType.contains("battery")) {
+                      battTempPath = "$tzPath/temp"
+                  }
+              }
+          ''').strip("\n"), "        ")
+
+          if old_thermal_block in qcom_src:
+              qcom_path.write_text(qcom_src.replace(old_thermal_block, new_thermal_block, 1), encoding="utf-8")
+              print("Patched QcomHardwareProvider.kt")
+          else:
+              raise SystemExit("ERROR: QcomHardwareProvider.kt thermal block not found")
+
+          # 2. Patch MonitorManager.kt for sdm845 platform detection & FPS rounding
+          mm_path = Path("app/src/main/java/org/chtholly/seriahud/MonitorManager.kt")
+          mm_src = mm_path.read_text(encoding="utf-8")
+          mm_src_new = mm_src.replace(
+              'private var hardwareProvider: IHardwareProvider = MtkHardwareProvider() // default',
+              'private var hardwareProvider: IHardwareProvider'
+          ).replace(
+              'else if (platform.contains("lito") || platform.contains("sm") || platform.contains("msm") || hardware.contains("qcom")) {',
+              'else if (platform.contains("sdm") || platform.contains("lito") || platform.contains("sm") || platform.contains("msm") || hardware.contains("qcom")) {'
+          ).replace(
+              'val currentFps = (1000000000L / avgFrametimeNs).toInt()',
+              'val currentFps = kotlin.math.round(1_000_000_000.0 / avgFrametimeNs).toInt()'
+          )
+          assert mm_src_new != mm_src, "MonitorManager.kt patch did not match"
+          mm_path.write_text(mm_src_new, encoding="utf-8")
+          print("Patched MonitorManager.kt")
+
+          # 3. Patch AbstractHardwareProvider.kt to guard negative sentinel temps
+          ahp_path = Path("app/src/main/java/org/chtholly/seriahud/AbstractHardwareProvider.kt")
+          ahp_src = ahp_path.read_text(encoding="utf-8")
+          ahp_src_new = ahp_src.replace(
+              '                val raw = line.toFloatOrNull() ?: 0f\n                if (raw != 0f) {\n                    lastSocTemp = when {',
+              '                val raw = line.toFloatOrNull() ?: 0f\n                if (raw > 0f) {\n                    lastSocTemp = when {'
+          ).replace(
+              '                val raw = line.toFloatOrNull() ?: 0f\n                if (raw != 0f) {\n                    lastBTemp = when {',
+              '                val raw = line.toFloatOrNull() ?: 0f\n                if (raw > 0f) {\n                    lastBTemp = when {'
+          )
+          assert ahp_src_new != ahp_src, "AbstractHardwareProvider.kt patch did not match"
+          ahp_path.write_text(ahp_src_new, encoding="utf-8")
+          print("Patched AbstractHardwareProvider.kt")
+          EOF
+
+      - name: Run unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: ./gradlew testDebugUnitTest
+
+      - name: Prepare release signing keystore
+        if: ${{ (inputs.build_type || 'release') == 'release' }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > release.keystore
+          elif [ ! -f release.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -storepass "${RELEASE_STORE_PASSWORD:-password}" \
+              -alias "${RELEASE_KEY_ALIAS:-release}" \
+              -keypass "${RELEASE_KEY_PASSWORD:-password}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=SeriaHud, OU=Dev, O=SeriaHud, L=Jakarta, ST=ID, C=ID"
+          fi
+
+      - name: Build Signed Release APK
+        if: ${{ (inputs.build_type || 'release') == 'release' }}
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD || 'password' }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS || 'release' }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD || 'password' }}
+        run: ./gradlew assembleRelease
+
+      - name: Build Debug APK
+        if: ${{ inputs.build_type == 'debug' }}
+        run: ./gradlew assembleDebug
+
+      - name: Rename APK output
+        id: apk
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'release' }}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          APK_SRC=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: APK file not found!"
+            exit 1
+          fi
+          APK_OUT="SeriaHud-${BUILD_TYPE}-sd845-${SHORT_SHA}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          echo "apk_path=$APK_OUT" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_OUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeriaHud-${{ inputs.build_type || 'release' }}-apk
+          path: ${{ steps.apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Send APK to Telegram
+        env:
+          BOT_API_KEY: ${{ secrets.BOT_API_KEY }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          SD845_FIX: ${{ inputs.apply_sd845_fix == true || github.event_name == 'push' }}
+        run: |
+          if [ -z "$BOT_API_KEY" ] || [ -z "$CHANNEL_ID" ]; then
+            echo "BOT_API_KEY atau CHANNEL_ID belum diset di repository secrets, lewati kirim Telegram."
+            exit 0
+          fi
+          CAPTION="SeriaHud APK (${BUILD_TYPE}, signed)
+Commit: ${GITHUB_SHA::7}
+SDM845 Fix: ${SD845_FIX}"
+          curl -fsSL -X POST "https://api.telegram.org/bot${BOT_API_KEY}/sendDocument" \
+            -F chat_id="${CHANNEL_ID}" \
+            -F document=@"${APK_PATH}" \
+            -F caption="${CAPTION}"
